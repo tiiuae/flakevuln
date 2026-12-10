@@ -1,0 +1,51 @@
+name: Scanner smoke test
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SCAN_TARGET: packages.x86_64-linux.default
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan the fixture
+        id: flakevuln
+        uses: ./
+        with:
+          flakeref: ./tests/fixtures/smoke
+          targets: ${{ env.SCAN_TARGET }}
+          sarif-location: tests/fixtures/smoke/flake.nix
+          save-caches: false
+          report-retention-days: 7
+
+      - name: Verify the scan and report
+        shell: bash
+        env:
+          FINDINGS_PATH: ${{ steps.flakevuln.outputs.findings-path }}
+          REPORT_PATH: ${{ steps.flakevuln.outputs.report-path }}
+          SARIF_PATH: ${{ steps.flakevuln.outputs.sarif }}
+        run: |
+          # SARIF confirms the current scan produced validated results, even
+          # when there are zero findings. Also reject recorded scan errors.
+          jq -e '.version == "2.1.0" and (.runs | type == "array" and length > 0)' "$SARIF_PATH"
+          jq -e --arg target "$SCAN_TARGET" '
+            .errors == {} and
+            any(.completed_scans[]; .[1] == $target and .[2] == "current")
+          ' "$FINDINGS_PATH"
+          test -s "$REPORT_PATH/README.md"
+          test -s "$REPORT_PATH/${SCAN_TARGET}.md"

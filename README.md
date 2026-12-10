@@ -168,6 +168,7 @@ repositories also need GitHub Code Security enabled and `actions: read`.
 | `nixtracker` | no | `false` | Enable best-effort Nixpkgs security tracker enrichment during report rendering. |
 | `token` | no | `""` | Optional token for `nixprs`; when empty, the trusted report step falls back to `github.token`. |
 | `cachix-caches` | no | `""` | Space-delimited Cachix cache names to add as read-only substituters. |
+| `save-caches` | no | `true` | Update the local previous-run baseline and upload refreshed caches to GitHub Actions. |
 | `upload-report` | no | `true` | Upload the findings and rendered report as an artifact. With `false` the Step Summary is still trimmed, so publish `report-path` yourself or the omitted tables are unreachable. |
 | `report-retention-days` | no | `30` | Number of days to retain the uploaded report artifact. |
 | `sarif-location` | no | `""` | Repository-relative file responsible for the scanned closure. Enables SARIF output for a single target. |
@@ -253,8 +254,9 @@ repositories also need GitHub Code Security enabled and `actions: read`.
 
 ### Caches and report output
 
-The action restores the newest matching cache entry from earlier runs and saves
-fresh state for the next run. It persists:
+The action restores the newest matching cache entry from earlier runs. With
+`save-caches: true`, it updates the local baseline and uploads these caches
+for the next run:
 
 - the `grype` database
 - the `vulnix` database
