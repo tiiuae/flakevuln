@@ -57,6 +57,11 @@ jobs:
 
 Prefer pinning the action to a full commit SHA in production workflows.
 
+Dependabot picks what to follow from the pinned commit: if it carries a
+version tag, Dependabot proposes newer version tags; otherwise it proposes
+the latest `main` commit. To follow `main`, pin a commit that has no version
+tag.
+
 ### Example with optional inputs
 
 ```yaml
