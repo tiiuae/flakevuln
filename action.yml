@@ -36,6 +36,9 @@ inputs:
   cachix-caches:
     description: Space-separated Cachix cache names to use as read-only substituters
     default: ''
+  save-caches:
+    description: Update the local previous-run baseline and upload refreshed caches to GitHub Actions.
+    default: 'true'
   upload-report:
     description: Upload the findings and rendered markdown report as a GitHub Actions artifact
     default: 'true'
@@ -302,6 +305,7 @@ runs:
         NIXPRS_EXCLUDE_PACKAGES: ${{ inputs.nixprs-exclude-packages }}
         NIXTRACKER: ${{ inputs.nixtracker }}
         BASELINE_FINDINGS: ${{ steps.baseline-scope.outputs.baseline_path }}
+        SAVE_CACHES: ${{ inputs.save-caches }}
         FLAKEVULN_REPORT_ARTIFACT_NAME: ${{ inputs.upload-report == 'true' && steps.cache-meta.outputs.report_artifact_name || '' }}
         FLAKEVULN_REPORT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         # Composite actions do not auto-inherit github.token.
@@ -315,7 +319,9 @@ runs:
         done
         if [ "$NIXTRACKER" = "true" ]; then args+=( --nixtracker ); fi
         args+=( --baseline-findings="$BASELINE_FINDINGS" )
-        args+=( --update-baseline-findings="$BASELINE_FINDINGS" )
+        if [ "$SAVE_CACHES" = "true" ]; then
+          args+=( --update-baseline-findings="$BASELINE_FINDINGS" )
+        fi
         "$FLAKEVULN_BIN" "${args[@]}"
         {
           echo "report=$OUTDIR/report"
@@ -333,6 +339,7 @@ runs:
 
     - name: Probe local tool caches for save
       id: cache-save-probe
+      if: ${{ inputs.save-caches == 'true' }}
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
