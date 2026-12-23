@@ -70,11 +70,19 @@ def _create_github_session(token):
     per_minute = (
         AUTH_SEARCH_REQUESTS_PER_MINUTE if token else ANON_SEARCH_REQUESTS_PER_MINUTE
     )
+    # GitHub's /search/issues responses include "Vary: ..., Authorization, ...".
+    # Because requests-cache keeps "Authorization" in DEFAULT_IGNORED_PARAMS
+    # (and redacts it before writing to http_cache.sqlite), _validate_vary()
+    # otherwise forces a cache miss on every authenticated request. --nixprs
+    # only queries public repo:NixOS/nixpkgs PRs (the token only raises the
+    # rate limit), so stripping Authorization from Vary restores caching while
+    # keeping tokens redacted on disk.
     session = create_cached_limited_session(
         per_minute=per_minute,
         per_second=SEARCH_REQUESTS_PER_SECOND,
         expire_after=GITHUB_API_CACHE_SECONDS,
         user_agent=USER_AGENT,
+        strip_vary_headers=("Authorization",),
     )
     session.headers.update({"Accept": "application/vnd.github+json"})
     if token:

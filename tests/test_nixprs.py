@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Tests for the best-effort nixpkgs PR enrichment."""
 
+import io
 from pathlib import Path
 
 import pytest
 import requests
+import urllib3
 
-from flakevuln import nixprs
+from flakevuln import http_cache, nixprs
 
 
 def test_enrich_annotates_non_whitelisted():
@@ -460,7 +462,118 @@ def test_create_github_session_uses_higher_budget_with_token(monkeypatch):
     assert isinstance(auth, FakeSession)
     assert captured[0]["per_minute"] == nixprs.ANON_SEARCH_REQUESTS_PER_MINUTE
     assert captured[0]["per_second"] == nixprs.SEARCH_REQUESTS_PER_SECOND
+    assert captured[0]["strip_vary_headers"] == ("Authorization",)
     assert "Authorization" not in anon.headers
     assert captured[1]["per_minute"] == nixprs.AUTH_SEARCH_REQUESTS_PER_MINUTE
     assert captured[1]["per_second"] == nixprs.SEARCH_REQUESTS_PER_SECOND
+    assert captured[1]["strip_vary_headers"] == ("Authorization",)
     assert auth.headers["Authorization"] == "Bearer secret-token"
+
+
+class _StubGitHubAdapter(requests.adapters.BaseAdapter):
+    """In-memory adapter mimicking GitHub's Vary: Authorization response."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def send(self, request, **kwargs):
+        self.calls += 1
+        headers = {
+            "Content-Type": "application/json",
+            "Vary": (
+                "Accept, Authorization, Cookie, X-GitHub-OTP, "
+                "Accept-Encoding, Accept, X-Requested-With"
+            ),
+        }
+        body = b'{"items": [{"html_url": "https://github.com/NixOS/nixpkgs/pull/123"}]}'
+        response = requests.Response()
+        response.status_code = 200
+        response.reason = "OK"
+        response.raw = urllib3.HTTPResponse(
+            body=io.BytesIO(body),
+            headers=headers,
+            status=200,
+            reason="OK",
+            preload_content=False,
+            request_url=request.url,
+        )
+        response._content = body
+        response._content_consumed = True
+        response.headers.update(headers)
+        response.url = request.url
+        response.request = request
+        return response
+
+    def close(self):
+        return None
+
+
+def test_create_github_session_caches_authenticated_vary_authorization(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("XDG_CACHE_HOME", tmp_path.as_posix())
+    adapter = _StubGitHubAdapter()
+    query = "repo:NixOS/nixpkgs is:pr CVE-2026-0001"
+    expected = ["https://github.com/NixOS/nixpkgs/pull/123"]
+
+    session1 = nixprs._create_github_session("secret-token")
+    try:
+        session1.mount("https://", adapter)
+        urls1 = nixprs._default_fetcher(
+            query, "secret-token", lambda _s: None, session=session1
+        )
+    finally:
+        session1.close()
+
+    session2 = nixprs._create_github_session("secret-token")
+    try:
+        session2.mount("https://", adapter)
+        urls2 = nixprs._default_fetcher(
+            query, "secret-token", lambda _s: None, session=session2
+        )
+    finally:
+        session2.close()
+
+    assert urls1 == expected
+    assert urls2 == expected
+    assert adapter.calls == 1
+    cache_db = tmp_path / "sbomnix" / "http_cache.sqlite"
+    assert b"secret-token" not in cache_db.read_bytes()
+
+
+def test_create_cached_limited_session_preserves_vary_by_default(tmp_path):
+    adapter = _StubGitHubAdapter()
+    session = http_cache.create_cached_limited_session(
+        per_second=10,
+        expire_after=3600,
+        cache_name=str(tmp_path / "http_cache"),
+    )
+    try:
+        session.mount("https://", adapter)
+        session.headers["Authorization"] = "Bearer secret-token"
+        url = "https://api.github.com/search/issues?q=CVE-2026-0001&per_page=5"
+        r1 = session.get(url)
+        r2 = session.get(url)
+    finally:
+        session.close()
+
+    assert getattr(r1, "from_cache", False) is False
+    assert getattr(r2, "from_cache", False) is False
+    assert adapter.calls == 2
+
+
+def test_strip_vary_headers_edge_cases():
+    sole = requests.Response()
+    sole.headers["Vary"] = "Authorization"
+    http_cache._strip_vary_headers(sole, ("authorization",))
+    assert "Vary" not in sole.headers
+
+    wildcard = requests.Response()
+    wildcard.headers["Vary"] = "*"
+    http_cache._strip_vary_headers(wildcard, ("Authorization",))
+    assert wildcard.headers["Vary"] == "*"
+
+    mixed = requests.Response()
+    mixed.headers["Vary"] = "Accept, Authorization, Cookie"
+    http_cache._strip_vary_headers(mixed, ("AUTHORIZATION",))
+    assert mixed.headers["Vary"] == "Accept, Cookie"

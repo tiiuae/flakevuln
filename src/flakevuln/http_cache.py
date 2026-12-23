@@ -11,9 +11,9 @@ import tempfile
 from collections.abc import Collection
 from getpass import getuser
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from requests import Session
+from requests import PreparedRequest, Response, Session
 from requests.adapters import HTTPAdapter
 from requests_cache import CacheMixin
 from requests_ratelimiter import LimiterMixin
@@ -22,7 +22,44 @@ from urllib3.util.retry import Retry
 DEFAULT_RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
 
 
-class CachedLimiterSession(CacheMixin, LimiterMixin, Session):  # pyright: ignore[reportIncompatibleMethodOverride]
+def _strip_vary_headers(response: Response, strip_headers: Collection[str]) -> None:
+    """Remove selected header names from a response's Vary header."""
+    vary = response.headers.get("Vary")
+    if not vary or vary.strip() == "*":
+        return
+    to_strip = {header.strip().lower() for header in strip_headers if header.strip()}
+    if not to_strip:
+        return
+    kept = [
+        part.strip()
+        for part in vary.split(",")
+        if part.strip() and part.strip().lower() not in to_strip
+    ]
+    if kept:
+        response.headers["Vary"] = ", ".join(kept)
+    else:
+        response.headers.pop("Vary", None)
+
+
+if TYPE_CHECKING:
+    _MIXIN_BASE = Session
+else:
+    _MIXIN_BASE = object
+
+
+class _StripVaryMixin(_MIXIN_BASE):
+    """Strip selected header names from live responses' Vary header before caching."""
+
+    strip_vary_headers: frozenset[str] = frozenset()
+
+    def send(self, request: PreparedRequest, **kwargs: Any) -> Response:
+        response = super().send(request, **kwargs)
+        if self.strip_vary_headers:
+            _strip_vary_headers(response, self.strip_vary_headers)
+        return response
+
+
+class CachedLimiterSession(CacheMixin, _StripVaryMixin, LimiterMixin, Session):  # pyright: ignore[reportIncompatibleMethodOverride]
     """Requests session with persistent caching and rate limiting."""
 
 
@@ -87,6 +124,7 @@ def create_cached_limited_session(  # noqa: PLR0913
     user_agent: str | None = None,
     allowed_methods: Collection[str] = frozenset(("GET", "HEAD")),
     cache_name: str | None = None,
+    strip_vary_headers: Collection[str] = (),
 ) -> Session:
     """Create a cached, rate-limited session with retry policy attached."""
     kwargs: dict[str, Any] = {}
@@ -100,6 +138,9 @@ def create_cached_limited_session(  # noqa: PLR0913
         cache_name = str(shared_http_cache_name())
     kwargs["cache_name"] = cache_name
     session = CachedLimiterSession(**kwargs)
+    session.strip_vary_headers = frozenset(
+        header.strip().lower() for header in strip_vary_headers if header.strip()
+    )
     mount_retries(session, allowed_methods=allowed_methods)
     if user_agent:
         session.headers.update({"User-Agent": user_agent})
