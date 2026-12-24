@@ -4319,6 +4319,7 @@ def test_run_report_sanitizes_notes_and_logs_enrichment_timings(
                 {"vuln_id": "GHSA-test", "package": "app"},
                 {"vuln_id": "CVE-2026-0002", "package": "linux"},
                 {"vuln_id": "CVE-2026-0003", "package": "bash", "whitelist": True},
+                {"vuln_id": "not a plain id", "package": "curl"},
             ]
 
         def apply_nixprs(self, _actionable):
@@ -4382,9 +4383,9 @@ def test_run_report_sanitizes_notes_and_logs_enrichment_timings(
         "Report timing: write summary/baseline",
         "Report timing: total",
     ]
-    assert "(actionable=5, vuln_ids=4, cves=3)" in caplog.text
-    assert "(actionable=5, query_vuln_ids=2)" in caplog.text
-    assert "(actionable=5, cves=3)" in caplog.text
+    assert "(actionable=6, vuln_ids=5, cves=3)" in caplog.text
+    assert "(actionable=6, query_vuln_ids=2)" in caplog.text
+    assert "(actionable=6, cves=3)" in caplog.text
     assert "\n# injected" not in captured["text"]
     assert "bad note" in captured["text"]
 
