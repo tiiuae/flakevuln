@@ -3,6 +3,7 @@
 
 from pathlib import Path
 
+import pytest
 import requests
 
 from flakevuln import nixprs
@@ -112,6 +113,69 @@ def test_enrich_retries_same_vuln_id_after_failure():
     assert findings[0]["nixpkgs_pr"].endswith("/pull/1")
     assert findings[1]["nixpkgs_pr"] == findings[0]["nixpkgs_pr"]
     assert findings[2]["nixpkgs_pr"] == findings[0]["nixpkgs_pr"]
+
+
+@pytest.mark.parametrize(
+    "vuln_id",
+    [
+        "CVE-2026-0001",
+        "OSV-2026-1",
+        "GHSA-abcd-1234-wxyz",
+        "PYSEC-2026-1",
+        pytest.param("A" * 64, id="longest"),
+    ],
+)
+def test_enrich_searches_plain_vuln_ids(vuln_id):
+    queried = []
+
+    def fake_fetcher(query, token, sleeper):
+        queried.append(query)
+        return ["https://github.com/NixOS/nixpkgs/pull/1"]
+
+    findings = [{"vuln_id": vuln_id, "package": "a", "whitelist": False}]
+
+    assert nixprs.enrich_actionable(findings, token="t", fetcher=fake_fetcher) is True
+    assert queried == [f"repo:NixOS/nixpkgs is:pr {vuln_id}"]
+
+
+@pytest.mark.parametrize(
+    "vuln_id",
+    [
+        "CVE-2026-0001 repo:example/other",
+        "CVE-2026-0001\trepo:example/other",
+        "CVE-2026-0001\n",
+        "repo:example/other",
+        "org:example",
+        '"CVE-2026-0001"',
+        "-CVE-2026-0001",
+        "(CVE-2026-0001)",
+        " ",
+        pytest.param("A" * 65, id="too-long"),
+        pytest.param("x y" * 1000, id="long-with-spaces"),
+    ],
+)
+def test_enrich_never_searches_unexpected_vuln_ids(caplog, vuln_id):
+    queried = []
+
+    def fake_fetcher(query, token, sleeper):
+        queried.append(query)
+        return ["https://github.com/NixOS/nixpkgs/pull/1"]
+
+    findings = [
+        {"vuln_id": vuln_id, "package": "a", "whitelist": False},
+        {"vuln_id": vuln_id, "package": "b", "whitelist": False},
+        {"vuln_id": "CVE-2026-0002", "package": "c", "whitelist": False},
+    ]
+    ok = nixprs.enrich_actionable(findings, token="t", fetcher=fake_fetcher)
+
+    # The report must say the lookup was partial, and other ids still resolve.
+    assert ok is False
+    assert queried == ["repo:NixOS/nixpkgs is:pr CVE-2026-0002"]
+    assert "nixpkgs_pr" not in findings[0]
+    assert "nixpkgs_pr" not in findings[1]
+    assert findings[2]["nixpkgs_pr"].endswith("/pull/1")
+    assert caplog.text.count("unexpected vulnerability id") == 1
+    assert len(caplog.messages[0]) < 200
 
 
 def test_enrich_backfill_skips_whitelisted_and_excluded():

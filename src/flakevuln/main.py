@@ -5507,7 +5507,7 @@ def _run_report(  # noqa: PLR0913, PLR0914, PLR0915
             for finding in actionable
             if not finding.get("whitelist")
             and str(finding.get("package", "")).strip() not in excluded_pr_packages
-            and str(finding.get("vuln_id", "")).strip()
+            and nixprs.is_searchable_vuln_id(finding.get("vuln_id", ""))
         }
         cve_count = sum(nixtracker.is_cve_id(vuln_id) for vuln_id in vuln_ids)
         actionable_detail = (

@@ -14,6 +14,7 @@ scan/eval path.
 
 import logging
 import os
+import re
 import time
 import urllib.parse
 
@@ -33,6 +34,9 @@ DEFAULT_RATE_LIMIT_RETRY_DELAY = 60
 MAX_RATE_LIMIT_RETRY_DELAY = 120
 # Per vuln_id lookup attempts before the id is given up on for this run.
 MAX_LOOKUP_ATTEMPTS = 2
+# Findings are untrusted input and GitHub search has its own query syntax, so
+# only search for short, plain identifiers such as CVE-2026-0001 or OSV-2026-1.
+SEARCHABLE_VULN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def _rate_limit_retry_delay(resp, *, fallback_delay, now=None):
@@ -117,6 +121,11 @@ def _default_fetcher(
             session.close()
 
 
+def is_searchable_vuln_id(value):
+    """Return True when `value` is a short, plain identifier safe to search for."""
+    return bool(SEARCHABLE_VULN_ID_RE.fullmatch(str(value)))
+
+
 def _eligible_findings(actionable, excluded_packages):
     """Yield the (finding, vuln_id) pairs that qualify for a PR lookup."""
     for finding in actionable:
@@ -138,8 +147,9 @@ def enrich_actionable(
     still lacks one after retries and backfill. Only successful lookups are
     cached per vuln_id: a failed id is retried once by the next finding that
     shares it, then given up on so duplicates do not each pay for the same
-    failure. `fetcher` is injectable for testing; by default it queries the
-    live GitHub search API.
+    failure. An id that `is_searchable_vuln_id` rejects is never searched for and
+    counts as a missing result. `fetcher` is injectable for testing; by default
+    it queries the live GitHub search API.
     """
     excluded_packages = {
         str(package).strip()
@@ -162,6 +172,13 @@ def enrich_actionable(
                 finding["nixpkgs_pr"] = pr_urls_by_vuln_id[vuln_id]
                 continue
             if failures_by_vuln_id.get(vuln_id, 0) >= MAX_LOOKUP_ATTEMPTS:
+                continue
+            if not is_searchable_vuln_id(vuln_id):
+                LOG.warning(
+                    "Skipping nixpkgs PR lookup for unexpected vulnerability id %.100r",
+                    vuln_id,
+                )
+                failures_by_vuln_id[vuln_id] = MAX_LOOKUP_ATTEMPTS
                 continue
             query = f"repo:NixOS/nixpkgs is:pr {vuln_id}"
             try:
