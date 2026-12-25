@@ -8,7 +8,7 @@ to flakevuln's GitHub API queries.
 
 import os
 import tempfile
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from getpass import getuser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -124,6 +124,7 @@ def create_cached_limited_session(  # noqa: PLR0913
     user_agent: str | None = None,
     allowed_methods: Collection[str] = frozenset(("GET", "HEAD")),
     cache_name: str | None = None,
+    filter_fn: Callable[[Response], bool] | None = None,
     strip_vary_headers: Collection[str] = (),
 ) -> Session:
     """Create a cached, rate-limited session with retry policy attached."""
@@ -137,6 +138,8 @@ def create_cached_limited_session(  # noqa: PLR0913
     if cache_name is None:
         cache_name = str(shared_http_cache_name())
     kwargs["cache_name"] = cache_name
+    if filter_fn is not None:
+        kwargs["filter_fn"] = filter_fn
     session = CachedLimiterSession(**kwargs)
     session.strip_vary_headers = frozenset(
         header.strip().lower() for header in strip_vary_headers if header.strip()
