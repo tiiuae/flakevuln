@@ -37,6 +37,64 @@ MAX_LOOKUP_ATTEMPTS = 2
 # Findings are untrusted input and GitHub search has its own query syntax, so
 # only search for short, plain identifiers such as CVE-2026-0001 or OSV-2026-1.
 SEARCHABLE_VULN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+NIXPKGS_PR_URL_RE = re.compile(
+    r"^https://github\.com/(?i:NixOS/nixpkgs)/pull/[1-9][0-9]*\Z"
+)
+NIXPKGS_REPOSITORY_URL_RE = re.compile(
+    r"^https://api\.github\.com/repos/(?i:NixOS/nixpkgs)\Z"
+)
+
+
+class _PrSearchUrls(list):
+    """Validated PR URLs carrying whether the search response was complete."""
+
+    def __init__(self, urls=(), *, complete=True):
+        super().__init__(urls)
+        self.complete = complete
+
+
+def _validated_nixpkgs_pr_url(item):
+    """Return a validated NixOS/nixpkgs PR URL from a search item, or None."""
+    if not isinstance(item, dict):
+        return None
+    html_url = item.get("html_url")
+    if not isinstance(html_url, str) or not NIXPKGS_PR_URL_RE.fullmatch(html_url):
+        return None
+    if "repository_url" in item:
+        repo_url = item["repository_url"]
+        if not isinstance(repo_url, str) or not NIXPKGS_REPOSITORY_URL_RE.fullmatch(
+            repo_url
+        ):
+            return None
+    return html_url
+
+
+def _parse_search_response(resp):
+    """Return validated NixOS/nixpkgs PR URLs with a completeness flag."""
+    payload = resp.json()
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("malformed GitHub search response")
+    complete = payload.get("incomplete_results") is False
+    urls = []
+    for item in items:
+        url = _validated_nixpkgs_pr_url(item)
+        if url is None:
+            complete = False
+            continue
+        if len(urls) < MAX_RESULTS and url not in urls:
+            urls.append(url)
+    return _PrSearchUrls(urls, complete=complete)
+
+
+def _cache_complete_search_response(response) -> bool:
+    """Keep incomplete, malformed, or non-nixpkgs responses out of the cache."""
+    if getattr(response, "status_code", None) != 200:
+        return False
+    try:
+        return _parse_search_response(response).complete
+    except (ValueError, TypeError):
+        return False
 
 
 def _rate_limit_retry_delay(resp, *, fallback_delay, now=None):
@@ -70,11 +128,21 @@ def _create_github_session(token):
     per_minute = (
         AUTH_SEARCH_REQUESTS_PER_MINUTE if token else ANON_SEARCH_REQUESTS_PER_MINUTE
     )
+    # GitHub's /search/issues responses include "Vary: ..., Authorization, ...".
+    # Because requests-cache keeps "Authorization" in DEFAULT_IGNORED_PARAMS
+    # (and redacts it before writing to http_cache.sqlite), _validate_vary()
+    # otherwise forces a cache miss on every authenticated request. --nixprs
+    # only queries public repo:NixOS/nixpkgs PRs (the token only raises the
+    # rate limit), so stripping Authorization from Vary restores caching while
+    # keeping tokens redacted on disk. filter_fn restricts caching to complete,
+    # valid NixOS/nixpkgs responses.
     session = create_cached_limited_session(
         per_minute=per_minute,
         per_second=SEARCH_REQUESTS_PER_SECOND,
         expire_after=GITHUB_API_CACHE_SECONDS,
         user_agent=USER_AGENT,
+        filter_fn=_cache_complete_search_response,
+        strip_vary_headers=("Authorization",),
     )
     session.headers.update({"Accept": "application/vnd.github+json"})
     if token:
@@ -111,9 +179,7 @@ def _default_fetcher(
                 delay *= 2
                 continue
             resp.raise_for_status()
-            payload = resp.json()
-            items = payload.get("items", [])
-            return [item["html_url"] for item in items[:MAX_RESULTS]]
+            return _parse_search_response(resp)
         # Not reachable: the last attempt either returns or raises above.
         return []
     finally:
@@ -138,14 +204,93 @@ def _eligible_findings(actionable, excluded_packages):
         yield finding, vuln_id
 
 
+def _call_fetcher(fetcher, query, token, sleeper, session):
+    """Invoke `fetcher`, passing `session` only when using the default fetcher."""
+    if session is None:
+        return fetcher(query, token, sleeper)
+    return fetcher(query, token, sleeper, session=session)
+
+
+def _merge_partial_urls(existing, incoming):
+    """Merge unique PR URLs preserving order up to MAX_RESULTS."""
+    merged = list(existing)
+    for url in incoming:
+        if len(merged) >= MAX_RESULTS:
+            break
+        if url not in merged:
+            merged.append(url)
+    return merged
+
+
+class _LookupState:
+    """Per-run cache and retry state for nixpkgs PR lookups."""
+
+    def __init__(self, *, fetcher, token, sleeper, session):
+        self.fetcher = fetcher
+        self.token = token
+        self.sleeper = sleeper
+        self.session = session
+        self.complete_urls = {}
+        self.partial_urls = {}
+        self.failures = {}
+        self.queried = []
+
+    def lookup(self, finding, vuln_id):
+        """Resolve one eligible finding, retrying failures and partial responses."""
+        self.queried.append((finding, vuln_id))
+        if (
+            vuln_id in self.complete_urls
+            or self.failures.get(vuln_id, 0) >= MAX_LOOKUP_ATTEMPTS
+        ):
+            return
+        if not is_searchable_vuln_id(vuln_id):
+            LOG.warning(
+                "Skipping nixpkgs PR lookup for unexpected vulnerability id %.100r",
+                vuln_id,
+            )
+            self.failures[vuln_id] = MAX_LOOKUP_ATTEMPTS
+            return
+        query = f"repo:NixOS/nixpkgs is:pr {vuln_id}"
+        try:
+            urls = _call_fetcher(
+                self.fetcher, query, self.token, self.sleeper, self.session
+            )
+        except Exception as error:
+            LOG.warning("nixpkgs PR enrichment failed for %s: %s", vuln_id, error)
+            self.failures[vuln_id] = self.failures.get(vuln_id, 0) + 1
+            return
+        if not getattr(urls, "complete", True):
+            LOG.warning(
+                "nixpkgs PR enrichment returned incomplete or invalid results for %s",
+                vuln_id,
+            )
+            self.failures[vuln_id] = self.failures.get(vuln_id, 0) + 1
+            merged = _merge_partial_urls(self.partial_urls.get(vuln_id, ()), urls)
+            if merged:
+                self.partial_urls[vuln_id] = merged
+            return
+        self.complete_urls[vuln_id] = " ".join(urls)
+
+    def apply(self):
+        """Write resolved links onto findings and report whether all are complete."""
+        for finding, vuln_id in self.queried:
+            if vuln_id in self.complete_urls:
+                finding["nixpkgs_pr"] = self.complete_urls[vuln_id]
+            elif vuln_id in self.partial_urls:
+                finding["nixpkgs_pr"] = " ".join(self.partial_urls[vuln_id])
+        return all(vuln_id in self.complete_urls for _finding, vuln_id in self.queried)
+
+
 def enrich_actionable(
     actionable, token="", *, exclude_packages=(), sleeper=None, fetcher=None
 ):
     """Annotate each non-whitelisted finding with a `nixpkgs_pr` field.
 
-    Returns True if every eligible finding got a lookup result, False if any
-    still lacks one after retries and backfill. Only successful lookups are
-    cached per vuln_id: a failed id is retried once by the next finding that
+    Returns True if every eligible finding got a complete lookup result, False
+    if any failed or returned incomplete or invalid data after retries and
+    backfill. Valid NixOS/nixpkgs PR links from incomplete or invalid responses
+    are still preserved on findings. Only complete lookups are cached per
+    vuln_id: a failed or incomplete id is retried once by the next finding that
     shares it, then given up on so duplicates do not each pay for the same
     failure. An id that `is_searchable_vuln_id` rejects is never searched for and
     counts as a missing result. `fetcher` is injectable for testing; by default
@@ -162,43 +307,11 @@ def enrich_actionable(
     if not token:
         LOG.warning("No GH_TOKEN for --nixprs; using anonymous (low) rate limit")
     session = _create_github_session(token) if use_default_fetcher else None
-    pr_urls_by_vuln_id = {}
-    failures_by_vuln_id = {}
-    queried = []
+    state = _LookupState(fetcher=fetcher, token=token, sleeper=sleeper, session=session)
     try:
         for finding, vuln_id in _eligible_findings(actionable, excluded_packages):
-            queried.append((finding, vuln_id))
-            if vuln_id in pr_urls_by_vuln_id:
-                finding["nixpkgs_pr"] = pr_urls_by_vuln_id[vuln_id]
-                continue
-            if failures_by_vuln_id.get(vuln_id, 0) >= MAX_LOOKUP_ATTEMPTS:
-                continue
-            if not is_searchable_vuln_id(vuln_id):
-                LOG.warning(
-                    "Skipping nixpkgs PR lookup for unexpected vulnerability id %.100r",
-                    vuln_id,
-                )
-                failures_by_vuln_id[vuln_id] = MAX_LOOKUP_ATTEMPTS
-                continue
-            query = f"repo:NixOS/nixpkgs is:pr {vuln_id}"
-            try:
-                if session is None:
-                    urls = fetcher(query, token, sleeper)
-                else:
-                    urls = fetcher(query, token, sleeper, session=session)
-                joined = " ".join(urls)
-            except Exception as error:
-                LOG.warning("nixpkgs PR enrichment failed for %s: %s", vuln_id, error)
-                failures_by_vuln_id[vuln_id] = failures_by_vuln_id.get(vuln_id, 0) + 1
-                continue
-            pr_urls_by_vuln_id[vuln_id] = joined
-            finding["nixpkgs_pr"] = pr_urls_by_vuln_id[vuln_id]
-        # A vuln_id that failed early can succeed on its retry; backfill the
-        # findings that passed through before that success was cached.
-        for finding, vuln_id in queried:
-            if "nixpkgs_pr" not in finding and vuln_id in pr_urls_by_vuln_id:
-                finding["nixpkgs_pr"] = pr_urls_by_vuln_id[vuln_id]
-        return all("nixpkgs_pr" in finding for finding, _vuln_id in queried)
+            state.lookup(finding, vuln_id)
+        return state.apply()
     finally:
         if session is not None:
             session.close()
